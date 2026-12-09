@@ -1,15 +1,26 @@
 import sqlite3
 import json
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, List, Optional
+from typing import Iterator, List, Optional, Union
+
+
+VALID_TIERS = ("free", "pro", "team", "enterprise")
+SETTINGS_BOOL_FIELDS = ("inline_suggestions", "auto_route_models")
+SETTINGS_FIELDS = SETTINGS_BOOL_FIELDS + ("preferred_model",)
+PROPOSAL_STATUSES = ("draft", "accepted", "rejected", "exported")
+AGENT_TYPES = ("docs", "refactor", "test", "security")
+AGENT_STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
+AGENT_FINISHED_STATUSES = ("succeeded", "failed", "cancelled")
 
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     email TEXT UNIQUE NOT NULL COLLATE NOCASE,
-    tier TEXT NOT NULL DEFAULT 'free',
+    tier TEXT NOT NULL DEFAULT 'free'
+        CHECK (tier IN ('free', 'pro', 'team', 'enterprise')),
     token_balance INTEGER NOT NULL DEFAULT 50000 CHECK (token_balance >= 0),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -57,11 +68,83 @@ CREATE TABLE IF NOT EXISTS query_logs (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_wiki_pages_repo ON wiki_pages(repo_id);
+-- Feature 1: "Extend this code" proposals
+CREATE TABLE IF NOT EXISTS code_proposals (
+    id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    wiki_page_id TEXT REFERENCES wiki_pages(id) ON DELETE SET NULL,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    prompt TEXT NOT NULL,
+    diff_text TEXT NOT NULL,
+    source_files_json TEXT,
+    model_used TEXT,
+    status TEXT NOT NULL DEFAULT 'draft'
+        CHECK (status IN ('draft', 'accepted', 'rejected', 'exported')),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Feature 4: Docs / Refactor / Test / Security agent runs
+CREATE TABLE IF NOT EXISTS agent_runs (
+    id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    batch_id TEXT,
+    agent_type TEXT NOT NULL
+        CHECK (agent_type IN ('docs', 'refactor', 'test', 'security')),
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
+    input_json TEXT,
+    result_json TEXT,
+    error_message TEXT,
+    model_used TEXT,
+    tokens_consumed INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    started_at TIMESTAMP,
+    finished_at TIMESTAMP
+);
+
+-- Feature 5: every token change (deduction, top-up, refund...) is recorded here
+CREATE TABLE IF NOT EXISTS token_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    delta INTEGER NOT NULL,
+    balance_after INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    ref_id TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Feature 3 / 4: per-user preferences
+CREATE TABLE IF NOT EXISTS user_settings (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    inline_suggestions INTEGER NOT NULL DEFAULT 1 CHECK (inline_suggestions IN (0, 1)),
+    auto_route_models INTEGER NOT NULL DEFAULT 1 CHECK (auto_route_models IN (0, 1)),
+    preferred_model TEXT,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- (UNIQUE (repo_id, slug) already indexes repo_id, so this one was redundant)
+DROP INDEX IF EXISTS idx_wiki_pages_repo;
+CREATE INDEX IF NOT EXISTS idx_token_ledger_user ON token_ledger(user_id, id);
 CREATE INDEX IF NOT EXISTS idx_impact_runs_repo ON impact_runs(repo_id);
 CREATE INDEX IF NOT EXISTS idx_impact_runs_commit ON impact_runs(repo_id, commit_sha);
 CREATE INDEX IF NOT EXISTS idx_query_logs_user ON query_logs(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_proposals_repo ON code_proposals(repo_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_proposals_page ON code_proposals(wiki_page_id);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_repo ON agent_runs(repo_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_runs_batch ON agent_runs(batch_id);
 """
+
+
+def _loads(text: Optional[str], default):
+    """Decode JSON, falling back to `default` if empty or corrupt."""
+    if not text:
+        return default
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return default
 
 
 class Database:
@@ -79,7 +162,6 @@ class Database:
         conn = sqlite3.connect(str(self.db_path), timeout=10)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
         try:
             yield conn
             conn.commit()
@@ -91,12 +173,16 @@ class Database:
 
     def init_db(self):
         with self.get_connection() as conn:
+            # WAL is stored in the database file, so it only needs setting once.
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA_SQL)
 
     # ------------------------------------------------------------------
     # Users
     # ------------------------------------------------------------------
     def create_user(self, user_id: str, email: str, tier: str = "free") -> None:
+        if tier not in VALID_TIERS:
+            raise ValueError(f"tier must be one of {VALID_TIERS}")
         with self.get_connection() as conn:
             conn.execute(
                 "INSERT INTO users (id, email, tier) VALUES (?, ?, ?)",
@@ -118,36 +204,165 @@ class Database:
             return dict(row) if row else None
 
     def update_user_tier(self, user_id: str, tier: str) -> bool:
+        if tier not in VALID_TIERS:
+            raise ValueError(f"tier must be one of {VALID_TIERS}")
         with self.get_connection() as conn:
             cur = conn.execute(
                 "UPDATE users SET tier = ? WHERE id = ?", (tier, user_id)
             )
             return cur.rowcount == 1
 
-    def deduct_tokens(self, user_id: str, amount: int) -> bool:
+    @staticmethod
+    def _change_tokens(
+        conn: sqlite3.Connection,
+        user_id: str,
+        delta: int,
+        reason: str,
+        ref_id: Optional[str] = None,
+    ) -> bool:
+        """Change a balance and record it in the ledger, inside the caller's transaction.
+
+        Returns False (and writes nothing) if the user doesn't exist or the
+        balance would go below zero.
+        """
+        cur = conn.execute(
+            """
+            UPDATE users
+            SET token_balance = token_balance + ?
+            WHERE id = ? AND token_balance + ? >= 0
+            """,
+            (delta, user_id, delta),
+        )
+        if cur.rowcount != 1:
+            return False
+        balance = conn.execute(
+            "SELECT token_balance FROM users WHERE id = ?", (user_id,)
+        ).fetchone()[0]
+        conn.execute(
+            """
+            INSERT INTO token_ledger (user_id, delta, balance_after, reason, ref_id)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (user_id, delta, balance, reason, ref_id),
+        )
+        return True
+
+    def deduct_tokens(
+        self,
+        user_id: str,
+        amount: int,
+        reason: str = "deduction",
+        ref_id: Optional[str] = None,
+    ) -> bool:
         """Atomically deduct tokens. Returns False if the balance is insufficient."""
         if amount < 0:
             raise ValueError("amount must be non-negative")
         with self.get_connection() as conn:
-            cur = conn.execute(
-                """
-                UPDATE users
-                SET token_balance = token_balance - ?
-                WHERE id = ? AND token_balance >= ?
-                """,
-                (amount, user_id, amount),
-            )
-            return cur.rowcount == 1
+            return self._change_tokens(conn, user_id, -amount, reason, ref_id)
 
-    def add_tokens(self, user_id: str, amount: int) -> bool:
+    def add_tokens(
+        self,
+        user_id: str,
+        amount: int,
+        reason: str = "top_up",
+        ref_id: Optional[str] = None,
+    ) -> bool:
         if amount < 0:
             raise ValueError("amount must be non-negative")
         with self.get_connection() as conn:
-            cur = conn.execute(
-                "UPDATE users SET token_balance = token_balance + ? WHERE id = ?",
-                (amount, user_id),
+            return self._change_tokens(conn, user_id, amount, reason, ref_id)
+
+    def charge_and_log_query(
+        self,
+        log_id: str,
+        user_id: str,
+        query_type: str,
+        model_used: str,
+        tokens_consumed: int,
+        latency_ms: int = 0,
+    ) -> bool:
+        """Deduct tokens, write the ledger entry and log the query in ONE transaction.
+
+        Returns False (nothing written) if the balance is insufficient. If any
+        step raises, everything is rolled back, so you can never be charged
+        without a log, or logged without a charge.
+        """
+        if tokens_consumed < 0:
+            raise ValueError("tokens_consumed must be non-negative")
+        with self.get_connection() as conn:
+            if not self._change_tokens(
+                conn, user_id, -tokens_consumed, f"query:{query_type}", log_id
+            ):
+                return False
+            conn.execute(
+                """
+                INSERT INTO query_logs (
+                    id, user_id, query_type, model_used, tokens_consumed, latency_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (log_id, user_id, query_type, model_used, tokens_consumed, latency_ms),
             )
-            return cur.rowcount == 1
+            return True
+
+    def list_token_ledger(self, user_id: str, limit: int = 50) -> List[dict]:
+        """A user's token history, newest first."""
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM token_ledger WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # User settings
+    # ------------------------------------------------------------------
+    def get_user_settings(self, user_id: str) -> dict:
+        """Return the user's settings, or the defaults if they never changed any."""
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM user_settings WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        settings = {
+            "user_id": user_id,
+            "inline_suggestions": True,
+            "auto_route_models": True,
+            "preferred_model": None,
+        }
+        if row:
+            settings["inline_suggestions"] = bool(row["inline_suggestions"])
+            settings["auto_route_models"] = bool(row["auto_route_models"])
+            settings["preferred_model"] = row["preferred_model"]
+        return settings
+
+    def update_user_settings(self, user_id: str, **changes) -> dict:
+        """Change one or more settings, e.g. update_user_settings(u, inline_suggestions=False).
+
+        Pass preferred_model=None to clear the preferred model.
+        Raises ValueError for unknown setting names and sqlite3.IntegrityError
+        if the user doesn't exist.
+        """
+        unknown = set(changes) - set(SETTINGS_FIELDS)
+        if unknown:
+            raise ValueError(f"unknown settings: {sorted(unknown)}")
+        if changes:
+            values = {
+                key: int(bool(val)) if key in SETTINGS_BOOL_FIELDS else val
+                for key, val in changes.items()
+            }
+            assignments = ", ".join(f"{key} = ?" for key in values)
+            with self.get_connection() as conn:
+                conn.execute(
+                    "INSERT INTO user_settings (user_id) VALUES (?) "
+                    "ON CONFLICT(user_id) DO NOTHING",
+                    (user_id,),
+                )
+                conn.execute(
+                    f"UPDATE user_settings SET {assignments}, "
+                    "updated_at = CURRENT_TIMESTAMP WHERE user_id = ?",
+                    (*values.values(), user_id),
+                )
+        return self.get_user_settings(user_id)
 
     # ------------------------------------------------------------------
     # Repositories
@@ -192,7 +407,7 @@ class Database:
             return cur.rowcount == 1
 
     def delete_repository(self, repo_id: str) -> bool:
-        """Delete a repository; its wiki pages and impact runs cascade."""
+        """Delete a repository; its wiki pages, impact runs, proposals and agent runs cascade."""
         with self.get_connection() as conn:
             cur = conn.execute("DELETE FROM repositories WHERE id = ?", (repo_id,))
             return cur.rowcount == 1
@@ -242,8 +457,8 @@ class Database:
         result = dict(row)
         src = result.pop("source_files_json", None)
         sym = result.pop("ast_symbols_json", None)
-        result["source_files"] = json.loads(src) if src else []
-        result["ast_symbols"] = json.loads(sym) if sym else []
+        result["source_files"] = _loads(src, [])
+        result["ast_symbols"] = _loads(sym, [])
         return result
 
     def get_wiki_page(self, repo_id: str, slug: str) -> Optional[dict]:
@@ -345,6 +560,220 @@ class Database:
             return [dict(row) for row in rows]
 
     # ------------------------------------------------------------------
+    # Code proposals ("Extend this code")
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _decode_proposal_row(row: sqlite3.Row) -> dict:
+        result = dict(row)
+        result["source_files"] = _loads(result.pop("source_files_json", None), [])
+        return result
+
+    def create_proposal(
+        self,
+        proposal_id: str,
+        repo_id: str,
+        prompt: str,
+        diff_text: str,
+        wiki_page_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        source_files: Optional[list] = None,
+        model_used: Optional[str] = None,
+    ):
+        """Store an AI-generated proposal. It starts with status 'draft'."""
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO code_proposals (
+                    id, repo_id, wiki_page_id, user_id, prompt, diff_text,
+                    source_files_json, model_used
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    proposal_id,
+                    repo_id,
+                    wiki_page_id,
+                    user_id,
+                    prompt,
+                    diff_text,
+                    json.dumps(source_files, default=str) if source_files is not None else None,
+                    model_used,
+                ),
+            )
+
+    def get_proposal(self, proposal_id: str) -> Optional[dict]:
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM code_proposals WHERE id = ?", (proposal_id,)
+            ).fetchone()
+            return self._decode_proposal_row(row) if row else None
+
+    def list_proposals(
+        self,
+        repo_id: str,
+        wiki_page_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[dict]:
+        """List proposals for a repo, newest first. Optionally filter by page or status."""
+        query = "SELECT * FROM code_proposals WHERE repo_id = ?"
+        params: list = [repo_id]
+        if wiki_page_id is not None:
+            query += " AND wiki_page_id = ?"
+            params.append(wiki_page_id)
+        if status is not None:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        params.append(limit)
+
+        with self.get_connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [self._decode_proposal_row(row) for row in rows]
+
+    def update_proposal_status(self, proposal_id: str, status: str) -> bool:
+        if status not in PROPOSAL_STATUSES:
+            raise ValueError(f"status must be one of {PROPOSAL_STATUSES}")
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE code_proposals
+                SET status = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (status, proposal_id),
+            )
+            return cur.rowcount == 1
+
+    def delete_proposal(self, proposal_id: str) -> bool:
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM code_proposals WHERE id = ?", (proposal_id,)
+            )
+            return cur.rowcount == 1
+
+    # ------------------------------------------------------------------
+    # Agent runs (Docs / Refactor / Test / Security)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _decode_agent_row(row: sqlite3.Row) -> dict:
+        result = dict(row)
+        result["input"] = _loads(result.pop("input_json", None), None)
+        result["result"] = _loads(result.pop("result_json", None), None)
+        return result
+
+    def create_agent_run(
+        self,
+        run_id: str,
+        repo_id: str,
+        agent_type: str,
+        user_id: Optional[str] = None,
+        batch_id: Optional[str] = None,
+        input_data: Optional[dict] = None,
+        model_used: Optional[str] = None,
+    ):
+        """Register a run with status 'queued'.
+
+        Use the same `batch_id` for agents launched together in parallel.
+        """
+        if agent_type not in AGENT_TYPES:
+            raise ValueError(f"agent_type must be one of {AGENT_TYPES}")
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_runs (
+                    id, repo_id, user_id, batch_id, agent_type, input_json, model_used
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    repo_id,
+                    user_id,
+                    batch_id,
+                    agent_type,
+                    json.dumps(input_data, default=str) if input_data is not None else None,
+                    model_used,
+                ),
+            )
+
+    def start_agent_run(self, run_id: str) -> bool:
+        """queued -> running. Returns False if the run isn't queued."""
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE agent_runs
+                SET status = 'running', started_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'queued'
+                """,
+                (run_id,),
+            )
+            return cur.rowcount == 1
+
+    def finish_agent_run(
+        self,
+        run_id: str,
+        status: str,
+        result: Optional[dict] = None,
+        error_message: Optional[str] = None,
+        tokens_consumed: int = 0,
+    ) -> bool:
+        """Mark a run succeeded/failed/cancelled. Returns False if it was already finished."""
+        if status not in AGENT_FINISHED_STATUSES:
+            raise ValueError(f"status must be one of {AGENT_FINISHED_STATUSES}")
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE agent_runs
+                SET status = ?, result_json = ?, error_message = ?,
+                    tokens_consumed = ?, finished_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status IN ('queued', 'running')
+                """,
+                (
+                    status,
+                    json.dumps(result, default=str) if result is not None else None,
+                    error_message,
+                    tokens_consumed,
+                    run_id,
+                ),
+            )
+            return cur.rowcount == 1
+
+    def get_agent_run(self, run_id: str) -> Optional[dict]:
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_runs WHERE id = ?", (run_id,)
+            ).fetchone()
+            return self._decode_agent_row(row) if row else None
+
+    def list_agent_runs(
+        self,
+        repo_id: str,
+        agent_type: Optional[str] = None,
+        status: Optional[str] = None,
+        batch_id: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[dict]:
+        """List runs for a repo, newest first, with optional filters."""
+        query = "SELECT * FROM agent_runs WHERE repo_id = ?"
+        params: list = [repo_id]
+        if agent_type is not None:
+            query += " AND agent_type = ?"
+            params.append(agent_type)
+        if status is not None:
+            query += " AND status = ?"
+            params.append(status)
+        if batch_id is not None:
+            query += " AND batch_id = ?"
+            params.append(batch_id)
+        query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        params.append(limit)
+
+        with self.get_connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [self._decode_agent_row(row) for row in rows]
+
+    # ------------------------------------------------------------------
     # Query logs
     # ------------------------------------------------------------------
     def log_query(
@@ -367,6 +796,33 @@ class Database:
                 (log_id, user_id, query_type, model_used, tokens_consumed, latency_ms),
             )
 
+    def count_queries_since(self, user_id: str, since: Union[datetime, str]) -> int:
+        """Count a user's queries at or after `since`.
+
+        `since` is a datetime (naive values are treated as UTC) or a
+        'YYYY-MM-DD HH:MM:SS' string in UTC, which is how SQLite stores times.
+        """
+        if isinstance(since, datetime):
+            if since.tzinfo is not None:
+                since = since.astimezone(timezone.utc)
+            since = since.strftime("%Y-%m-%d %H:%M:%S")
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM query_logs WHERE user_id = ? AND created_at >= ?",
+                (user_id, since),
+            ).fetchone()
+            return row[0]
+
+    def count_queries_today(self, user_id: str) -> int:
+        """Queries since midnight UTC. Use this for the free plan's daily limit."""
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM query_logs "
+                "WHERE user_id = ? AND created_at >= date('now')",
+                (user_id,),
+            ).fetchone()
+            return row[0]
+
     def get_usage_summary(self, user_id: str) -> dict:
         with self.get_connection() as conn:
             row = conn.execute(
@@ -380,4 +836,3 @@ class Database:
                 (user_id,),
             ).fetchone()
             return dict(row)
-
