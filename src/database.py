@@ -1,12 +1,10 @@
 import sqlite3
 import json
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, List, Optional, Union
+from typing import Iterator, List, Optional
 
 
-VALID_TIERS = ("free", "pro", "team", "enterprise")
 SETTINGS_BOOL_FIELDS = ("inline_suggestions", "auto_route_models")
 SETTINGS_FIELDS = SETTINGS_BOOL_FIELDS + ("preferred_model",)
 PROPOSAL_STATUSES = ("draft", "accepted", "rejected", "exported")
@@ -19,8 +17,7 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     email TEXT UNIQUE NOT NULL COLLATE NOCASE,
-    tier TEXT NOT NULL DEFAULT 'free'
-        CHECK (tier IN ('free', 'pro', 'team', 'enterprise')),
+    tier TEXT NOT NULL DEFAULT 'free',
     token_balance INTEGER NOT NULL DEFAULT 50000 CHECK (token_balance >= 0),
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -136,6 +133,10 @@ CREATE INDEX IF NOT EXISTS idx_agent_runs_repo ON agent_runs(repo_id, created_at
 CREATE INDEX IF NOT EXISTS idx_agent_runs_batch ON agent_runs(batch_id);
 """
 
+MIGRATIONS = [
+    (1, SCHEMA_SQL),
+]
+
 
 def _loads(text: Optional[str], default):
     """Decode JSON, falling back to `default` if empty or corrupt."""
@@ -175,14 +176,26 @@ class Database:
         with self.get_connection() as conn:
             # WAL is stored in the database file, so it only needs setting once.
             conn.execute("PRAGMA journal_mode = WAL")
-            conn.executescript(SCHEMA_SQL)
+
+            current_version = conn.execute("PRAGMA user_version").fetchone()[0]
+            for version, sql in MIGRATIONS:
+                if version <= current_version:
+                    continue  # already applied to this database file
+                conn.executescript(sql)
+                # PRAGMA doesn't accept "?" parameters; `version` is our own
+                # int from MIGRATIONS, never user input, so this is safe.
+                conn.execute(f"PRAGMA user_version = {int(version)}")
+                current_version = version
+
+    def schema_version(self) -> int:
+        """The migration version currently applied to this database file."""
+        with self.get_connection() as conn:
+            return conn.execute("PRAGMA user_version").fetchone()[0]
 
     # ------------------------------------------------------------------
     # Users
     # ------------------------------------------------------------------
     def create_user(self, user_id: str, email: str, tier: str = "free") -> None:
-        if tier not in VALID_TIERS:
-            raise ValueError(f"tier must be one of {VALID_TIERS}")
         with self.get_connection() as conn:
             conn.execute(
                 "INSERT INTO users (id, email, tier) VALUES (?, ?, ?)",
@@ -203,9 +216,18 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
+    def delete_user(self, user_id: str) -> bool:
+        """Delete a user.
+
+        Their query_logs, code_proposals, agent_runs and token_ledger rows are
+        kept but have user_id set to NULL (they're history, not the user's own
+        data). Their user_settings row is deleted along with them.
+        """
+        with self.get_connection() as conn:
+            cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            return cur.rowcount == 1
+
     def update_user_tier(self, user_id: str, tier: str) -> bool:
-        if tier not in VALID_TIERS:
-            raise ValueError(f"tier must be one of {VALID_TIERS}")
         with self.get_connection() as conn:
             cur = conn.execute(
                 "UPDATE users SET tier = ? WHERE id = ?", (tier, user_id)
@@ -543,6 +565,11 @@ class Database:
             result["report"] = json.loads(result.pop("report_json"))
             return result
 
+    def delete_impact_run(self, run_id: str) -> bool:
+        with self.get_connection() as conn:
+            cur = conn.execute("DELETE FROM impact_runs WHERE id = ?", (run_id,))
+            return cur.rowcount == 1
+
     def list_impact_runs(self, repo_id: str, limit: int = 50) -> List[dict]:
         """List runs for a repo (summary only, without the full report)."""
         with self.get_connection() as conn:
@@ -746,6 +773,11 @@ class Database:
             ).fetchone()
             return self._decode_agent_row(row) if row else None
 
+    def delete_agent_run(self, run_id: str) -> bool:
+        with self.get_connection() as conn:
+            cur = conn.execute("DELETE FROM agent_runs WHERE id = ?", (run_id,))
+            return cur.rowcount == 1
+
     def list_agent_runs(
         self,
         repo_id: str,
@@ -773,6 +805,12 @@ class Database:
             rows = conn.execute(query, params).fetchall()
             return [self._decode_agent_row(row) for row in rows]
 
+    def reset_user_settings(self, user_id: str) -> dict:
+        """Clear a user's settings row, so get_user_settings reports defaults again."""
+        with self.get_connection() as conn:
+            conn.execute("DELETE FROM user_settings WHERE user_id = ?", (user_id,))
+        return self.get_user_settings(user_id)
+
     # ------------------------------------------------------------------
     # Query logs
     # ------------------------------------------------------------------
@@ -795,33 +833,6 @@ class Database:
                 """,
                 (log_id, user_id, query_type, model_used, tokens_consumed, latency_ms),
             )
-
-    def count_queries_since(self, user_id: str, since: Union[datetime, str]) -> int:
-        """Count a user's queries at or after `since`.
-
-        `since` is a datetime (naive values are treated as UTC) or a
-        'YYYY-MM-DD HH:MM:SS' string in UTC, which is how SQLite stores times.
-        """
-        if isinstance(since, datetime):
-            if since.tzinfo is not None:
-                since = since.astimezone(timezone.utc)
-            since = since.strftime("%Y-%m-%d %H:%M:%S")
-        with self.get_connection() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM query_logs WHERE user_id = ? AND created_at >= ?",
-                (user_id, since),
-            ).fetchone()
-            return row[0]
-
-    def count_queries_today(self, user_id: str) -> int:
-        """Queries since midnight UTC. Use this for the free plan's daily limit."""
-        with self.get_connection() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM query_logs "
-                "WHERE user_id = ? AND created_at >= date('now')",
-                (user_id,),
-            ).fetchone()
-            return row[0]
 
     def get_usage_summary(self, user_id: str) -> dict:
         with self.get_connection() as conn:
