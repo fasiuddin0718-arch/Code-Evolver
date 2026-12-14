@@ -8,6 +8,15 @@ from typing import Iterator, List, Optional
 SETTINGS_BOOL_FIELDS = ("inline_suggestions", "auto_route_models")
 SETTINGS_FIELDS = SETTINGS_BOOL_FIELDS + ("preferred_model",)
 PROPOSAL_STATUSES = ("draft", "accepted", "rejected", "exported")
+EXECUTION_STATUSES = ("queued", "running", "succeeded", "failed", "timed_out", "cancelled")
+EXECUTION_FINISHED_STATUSES = ("succeeded", "failed", "timed_out", "cancelled")
+CLEANUP_STATUSES = ("pending", "cleaned", "failed", "not_required")
+
+# History/log-style tables eligible for time-based retention cleanup.
+# Deliberately excludes repositories, wiki_pages and code_proposals: those
+# are work product, not logs, and should only ever be removed by an explicit
+# delete call, never by an age-based sweep.
+RETENTION_TABLES = ("query_logs", "token_ledger")
 AGENT_TYPES = ("docs", "refactor", "test", "security")
 AGENT_STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
 AGENT_FINISHED_STATUSES = ("succeeded", "failed", "cancelled")
@@ -133,8 +142,63 @@ CREATE INDEX IF NOT EXISTS idx_agent_runs_repo ON agent_runs(repo_id, created_at
 CREATE INDEX IF NOT EXISTS idx_agent_runs_batch ON agent_runs(batch_id);
 """
 
+
+# Schema migrations, applied in order and tracked via PRAGMA user_version.
+#
+# Each entry is (version_number, sql). version_number must increase by 1 each
+# time and never be reused or reordered once it has shipped: a database that
+# already has user_version = N will skip every entry whose version <= N.
+#
+# MIGRATIONS[0] (version 1) is the schema as it exists today. It's written
+# entirely with "IF NOT EXISTS" / "IF EXISTS" so it's safe to run against
+# either a brand-new file or an existing database created before this
+# versioning system was added (which starts at user_version = 0).
+#
+# To change the schema later (new table, new column, etc.), do NOT edit
+# SCHEMA_SQL or any old migration. Instead append a new tuple, e.g.:
+#
+#   MIGRATIONS.append((2, "ALTER TABLE users ADD COLUMN display_name TEXT;"))
+#
+# A column added this way should be nullable or have a DEFAULT, since it will
+# be applied to a table that may already have rows.
+EXECUTION_ATTEMPTS_SQL = """
+-- Execution attempts: one row per actual run of code/tests in a sandbox,
+-- e.g. triggered by the Test Agent, or to verify a proposed diff.
+CREATE TABLE IF NOT EXISTS execution_attempts (
+    id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    agent_run_id TEXT REFERENCES agent_runs(id) ON DELETE SET NULL,
+    proposal_id TEXT REFERENCES code_proposals(id) ON DELETE SET NULL,
+    commit_sha TEXT,
+    command TEXT NOT NULL,
+    sandbox_id TEXT,
+    status TEXT NOT NULL DEFAULT 'queued'
+        CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled')),
+    exit_code INTEGER,
+    stdout_log TEXT,
+    stderr_log TEXT,
+    test_summary_json TEXT,
+    artifacts_json TEXT,
+    cleanup_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (cleanup_status IN ('pending', 'cleaned', 'failed', 'not_required')),
+    error_message TEXT,
+    duration_ms INTEGER,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    started_at TIMESTAMP,
+    finished_at TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_execution_attempts_repo
+    ON execution_attempts(repo_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_execution_attempts_agent_run
+    ON execution_attempts(agent_run_id);
+CREATE INDEX IF NOT EXISTS idx_execution_attempts_proposal
+    ON execution_attempts(proposal_id);
+"""
+
 MIGRATIONS = [
     (1, SCHEMA_SQL),
+    (2, EXECUTION_ATTEMPTS_SQL),
 ]
 
 
@@ -429,7 +493,8 @@ class Database:
             return cur.rowcount == 1
 
     def delete_repository(self, repo_id: str) -> bool:
-        """Delete a repository; its wiki pages, impact runs, proposals and agent runs cascade."""
+        """Delete a repository; its wiki pages, impact runs, proposals, agent runs
+        and execution attempts all cascade."""
         with self.get_connection() as conn:
             cur = conn.execute("DELETE FROM repositories WHERE id = ?", (repo_id,))
             return cur.rowcount == 1
@@ -812,6 +877,152 @@ class Database:
         return self.get_user_settings(user_id)
 
     # ------------------------------------------------------------------
+    # Execution attempts (running code/tests in a sandbox)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _decode_execution_row(row: sqlite3.Row) -> dict:
+        result = dict(row)
+        result["test_summary"] = _loads(result.pop("test_summary_json", None), None)
+        result["artifacts"] = _loads(result.pop("artifacts_json", None), [])
+        return result
+
+    def create_execution_attempt(
+        self,
+        attempt_id: str,
+        repo_id: str,
+        command: str,
+        agent_run_id: Optional[str] = None,
+        proposal_id: Optional[str] = None,
+        commit_sha: Optional[str] = None,
+        sandbox_id: Optional[str] = None,
+    ):
+        """Register an attempt with status 'queued' and cleanup_status 'pending'."""
+        with self.get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO execution_attempts (
+                    id, repo_id, agent_run_id, proposal_id, commit_sha,
+                    command, sandbox_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (attempt_id, repo_id, agent_run_id, proposal_id, commit_sha,
+                 command, sandbox_id),
+            )
+
+    def start_execution_attempt(self, attempt_id: str) -> bool:
+        """queued -> running. Returns False if it wasn't queued."""
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE execution_attempts
+                SET status = 'running', started_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'queued'
+                """,
+                (attempt_id,),
+            )
+            return cur.rowcount == 1
+
+    def finish_execution_attempt(
+        self,
+        attempt_id: str,
+        status: str,
+        exit_code: Optional[int] = None,
+        stdout_log: Optional[str] = None,
+        stderr_log: Optional[str] = None,
+        test_summary: Optional[dict] = None,
+        artifacts: Optional[list] = None,
+        error_message: Optional[str] = None,
+        duration_ms: Optional[int] = None,
+    ) -> bool:
+        """Record the outcome of an attempt (status one of EXECUTION_FINISHED_STATUSES).
+
+        `duration_ms` should come from the execution harness's own timer
+        (wall-clock in the sandbox), since it's more accurate than diffing
+        the second-resolution started_at/finished_at timestamps here.
+        Returns False if the attempt was already finished.
+        """
+        if status not in EXECUTION_FINISHED_STATUSES:
+            raise ValueError(f"status must be one of {EXECUTION_FINISHED_STATUSES}")
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE execution_attempts
+                SET status = ?, exit_code = ?, stdout_log = ?, stderr_log = ?,
+                    test_summary_json = ?, artifacts_json = ?, error_message = ?,
+                    duration_ms = ?, finished_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status IN ('queued', 'running')
+                """,
+                (
+                    status,
+                    exit_code,
+                    stdout_log,
+                    stderr_log,
+                    json.dumps(test_summary, default=str) if test_summary is not None else None,
+                    json.dumps(artifacts, default=str) if artifacts is not None else None,
+                    error_message,
+                    duration_ms,
+                    attempt_id,
+                ),
+            )
+            return cur.rowcount == 1
+
+    def mark_cleanup_status(self, attempt_id: str, cleanup_status: str) -> bool:
+        """Update cleanup_status independently of execution status: cleanup
+        (tearing down the sandbox/container) can happen after, and separately
+        from, whether the execution itself succeeded or failed.
+        """
+        if cleanup_status not in CLEANUP_STATUSES:
+            raise ValueError(f"cleanup_status must be one of {CLEANUP_STATUSES}")
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                "UPDATE execution_attempts SET cleanup_status = ? WHERE id = ?",
+                (cleanup_status, attempt_id),
+            )
+            return cur.rowcount == 1
+
+    def get_execution_attempt(self, attempt_id: str) -> Optional[dict]:
+        with self.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM execution_attempts WHERE id = ?", (attempt_id,)
+            ).fetchone()
+            return self._decode_execution_row(row) if row else None
+
+    def list_execution_attempts(
+        self,
+        repo_id: str,
+        agent_run_id: Optional[str] = None,
+        proposal_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[dict]:
+        """List attempts for a repo, newest first, with optional filters."""
+        query = "SELECT * FROM execution_attempts WHERE repo_id = ?"
+        params: list = [repo_id]
+        if agent_run_id is not None:
+            query += " AND agent_run_id = ?"
+            params.append(agent_run_id)
+        if proposal_id is not None:
+            query += " AND proposal_id = ?"
+            params.append(proposal_id)
+        if status is not None:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        params.append(limit)
+
+        with self.get_connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [self._decode_execution_row(row) for row in rows]
+
+    def delete_execution_attempt(self, attempt_id: str) -> bool:
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM execution_attempts WHERE id = ?", (attempt_id,)
+            )
+            return cur.rowcount == 1
+
+    # ------------------------------------------------------------------
     # Query logs
     # ------------------------------------------------------------------
     def log_query(
@@ -847,3 +1058,107 @@ class Database:
                 (user_id,),
             ).fetchone()
             return dict(row)
+
+    # ------------------------------------------------------------------
+    # Backup
+    # ------------------------------------------------------------------
+    def backup_to(self, dest_path: "Path | str") -> Path:
+        """Write a consistent copy of the whole database to dest_path.
+
+        Uses SQLite's own backup API, so it is safe to call while the
+        database is open and in use elsewhere (it does not need exclusive
+        access, and it will not copy a half-written page). The destination
+        is a complete, independent .db file: opening it with Database(...)
+        gives a fully working copy, including WAL-pending data that hadn't
+        been checkpointed into the main file yet.
+        """
+        dest_path = Path(dest_path)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        source_conn = sqlite3.connect(str(self.db_path), timeout=10)
+        try:
+            dest_conn = sqlite3.connect(str(dest_path))
+            try:
+                source_conn.backup(dest_conn)
+            finally:
+                dest_conn.close()
+        finally:
+            source_conn.close()
+        return dest_path
+
+    # ------------------------------------------------------------------
+    # Retention (deleting old history rows)
+    # ------------------------------------------------------------------
+    def purge_old_records(self, table: str, older_than_days: int) -> int:
+        """Delete rows older than N days from one retention-eligible table
+        (query_logs or token_ledger). Returns how many rows were deleted.
+
+        For execution_attempts, use purge_old_execution_attempts instead:
+        it only removes finished runs, never a queued or running one.
+        """
+        if table not in RETENTION_TABLES:
+            raise ValueError(f"table must be one of {RETENTION_TABLES}")
+        if older_than_days < 0:
+            raise ValueError("older_than_days must be non-negative")
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                f"DELETE FROM {table} WHERE created_at < datetime('now', ?)",
+                (f"-{older_than_days} days",),
+            )
+            return cur.rowcount
+
+    def purge_old_execution_attempts(self, older_than_days: int) -> int:
+        """Delete finished execution attempts older than N days.
+
+        Never deletes a 'queued' or 'running' attempt, however old its
+        created_at is, since that would hide an attempt that's stuck rather
+        than actually old history.
+        """
+        if older_than_days < 0:
+            raise ValueError("older_than_days must be non-negative")
+        with self.get_connection() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM execution_attempts
+                WHERE created_at < datetime('now', ?)
+                  AND status IN ('succeeded', 'failed', 'timed_out', 'cancelled')
+                """,
+                (f"-{older_than_days} days",),
+            )
+            return cur.rowcount
+
+    def apply_retention_policy(
+        self,
+        query_logs_days: Optional[int] = 90,
+        token_ledger_days: Optional[int] = 365,
+        execution_attempts_days: Optional[int] = 30,
+    ) -> dict:
+        """Run the standard cleanup sweep. Pass None for any argument to
+        skip that table. Returns how many rows were deleted per table.
+
+        Defaults: query logs for 90 days, the token ledger for a year
+        (kept longer, since it's effectively financial history), and
+        finished execution attempts for 30 days. Call this on a schedule
+        (e.g. a daily cron job); it is not run automatically.
+        """
+        deleted = {}
+        if query_logs_days is not None:
+            deleted["query_logs"] = self.purge_old_records("query_logs", query_logs_days)
+        if token_ledger_days is not None:
+            deleted["token_ledger"] = self.purge_old_records("token_ledger", token_ledger_days)
+        if execution_attempts_days is not None:
+            deleted["execution_attempts"] = self.purge_old_execution_attempts(
+                execution_attempts_days
+            )
+        return deleted
+
+    # ------------------------------------------------------------------
+    # Integrity / recovery
+    # ------------------------------------------------------------------
+    def check_integrity(self) -> List[str]:
+        """Run SQLite's own integrity_check. Returns ["ok"] if the database
+        file is structurally sound, or a list of problems found otherwise.
+        Safe to run on a live database.
+        """
+        with self.get_connection() as conn:
+            rows = conn.execute("PRAGMA integrity_check").fetchall()
+            return [row[0] for row in rows]
